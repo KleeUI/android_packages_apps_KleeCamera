@@ -15,6 +15,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.hardware.camera2.CaptureRequest;
@@ -34,6 +35,7 @@ import android.view.ScaleGestureDetector;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -43,6 +45,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
+import android.widget.PopupWindow;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
@@ -79,7 +82,8 @@ public class MainActivity extends Activity implements CameraController.Listener 
         Mode.HIGH_RES, Mode.HDR, Mode.RAW, Mode.SLOW_MOTION, Mode.TIME_LAPSE, Mode.DOCUMENT
     };
     private static final Mode[] VIDEO_PROFILES = {
-        Mode.VIDEO, Mode.VIDEO_HIGH_FRAME_RATE, Mode.VIDEO_4K, Mode.VIDEO_4K_HIGH_FRAME_RATE
+        Mode.VIDEO_4K, Mode.VIDEO_4K_HIGH_FRAME_RATE, Mode.VIDEO,
+        Mode.VIDEO_HIGH_FRAME_RATE, Mode.VIDEO_720, Mode.VIDEO_720_HIGH_FRAME_RATE
     };
 
     private final boolean secureCamera;
@@ -96,6 +100,7 @@ public class MainActivity extends Activity implements CameraController.Listener 
     private TextView countLabel;
     private TextView zoomLabel;
     private TextView videoSettingsButton;
+    private PopupWindow videoSettingsPopup;
     private TextView exposureLabel;
     private TextView flipButton;
     private FrameLayout galleryButton;
@@ -104,6 +109,9 @@ public class MainActivity extends Activity implements CameraController.Listener 
     private HorizontalScrollView modeScroll;
     private LinearLayout modeRow;
     private LinearLayout lensRow;
+    private ZoomDialView zoomDial;
+    private boolean draggingZoom;
+    private final Runnable clearZoomLabel = () -> zoomLabel.setVisibility(View.GONE);
     private LinearLayout manualPanel;
     private final List<SeekBar> manualSliders = new ArrayList<>();
     private int accent;
@@ -137,6 +145,7 @@ public class MainActivity extends Activity implements CameraController.Listener 
     private String lastRear;
     private String lastFront;
     private float currentZoom = 1f;
+    private float selectedZoom = 1f;
     private int iso;
     private int exposureCompensation;
     private long exposureNanos;
@@ -245,7 +254,9 @@ public class MainActivity extends Activity implements CameraController.Listener 
             styleModeChip((TextView) modeRow.getChildAt(i));
         }
         for (int i = 0; i < lensRow.getChildCount(); i++) {
-            styleLensChip((TextView) lensRow.getChildAt(i));
+            if (lensRow.getChildAt(i) instanceof TextView) {
+                styleLensChip((TextView) lensRow.getChildAt(i));
+            }
         }
         for (SeekBar slider : manualSliders) tintSlider(slider);
         updateFlash();
@@ -275,6 +286,7 @@ public class MainActivity extends Activity implements CameraController.Listener 
     @Override
     protected void onDestroy() {
         if (notice != null) notice.removeCallbacks(clearNotice);
+        if (zoomLabel != null) zoomLabel.removeCallbacks(clearZoomLabel);
         if (guide != null) guide.hideFocusMark();
         thumbnails.shutdownNow();
         cameraGeneration++;
@@ -420,8 +432,12 @@ public class MainActivity extends Activity implements CameraController.Listener 
         lensRow.setBackground(shape(0xcc151412, 0x996a6457, 18, 1));
         viewport.addView(lensRow, inFrame(-2, dp(38), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 12));
         lensRow.setVisibility(View.GONE);
-        zoomLabel = overlayLabel("", 12);
-        viewport.addView(zoomLabel, inFrame(-2, -2, Gravity.TOP | Gravity.START, 12));
+        zoomDial = new ZoomDialView(this);
+        viewport.addView(zoomDial, inFrame(-1, dp(140), Gravity.BOTTOM, 0));
+        zoomLabel = label("", 19, Color.WHITE);
+        zoomLabel.setGravity(Gravity.CENTER);
+        zoomLabel.setShadowLayer(dp(3), 0, dp(1), Color.BLACK);
+        viewport.addView(zoomLabel, inFrame(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0));
         zoomLabel.setVisibility(View.GONE);
 
         recordingClock = new Chronometer(this);
@@ -587,10 +603,13 @@ public class MainActivity extends Activity implements CameraController.Listener 
             FrameLayout.LayoutParams lenses = (FrameLayout.LayoutParams) lensRow.getLayoutParams();
             lenses.height = dp(fullscreen ? 42 : 38);
             lenses.bottomMargin = fullscreen ? controlsHeight + dp(20) : dp(12);
+            FrameLayout.LayoutParams dial = (FrameLayout.LayoutParams) zoomDial.getLayoutParams();
+            dial.bottomMargin = fullscreen ? controlsHeight : 0;
+            ((FrameLayout.LayoutParams) zoomLabel.getLayoutParams()).bottomMargin =
+                    lenses.bottomMargin + dp(78);
             int overlayTop = (fullscreen ? top : 0) + dp(12);
             ((FrameLayout.LayoutParams) recordingClock.getLayoutParams()).topMargin = overlayTop;
             ((FrameLayout.LayoutParams) notice.getLayoutParams()).topMargin = overlayTop;
-            ((FrameLayout.LayoutParams) zoomLabel.getLayoutParams()).topMargin = overlayTop;
             FrameLayout.LayoutParams manual = (FrameLayout.LayoutParams) manualPanel.getLayoutParams();
             manual.bottomMargin = (fullscreen ? controlsHeight : 0) + dp(fullscreen ? 70 : 59);
             super.onMeasure(widthSpec, heightSpec);
@@ -689,72 +708,152 @@ public class MainActivity extends Activity implements CameraController.Listener 
     }
 
     private void updateLenses() {
+        finishZoomDrag();
         lensRow.removeAllViews();
         if (lens == null) return;
         boolean video = isVideoProfileMode(currentMode);
+        boolean zoomStrip = usesZoomStrip();
         for (Lens item : camera.getLenses()) {
             if (item.front != lens.front || !item.supports(video ? Mode.VIDEO : currentMode)) continue;
             boolean active = item.id.equals(lens.id);
-            boolean main = video && !item.front && "0".equals(item.id);
-            String name = main ? "1×" : video && "超广角".equals(item.label) ? "W" : item.label;
+            boolean main = zoomStrip && "0".equals(item.id);
+            boolean wide = zoomStrip && "2".equals(item.id);
+            String name = main ? "1×" : wide ? "W" : item.label;
             TextView chip = addLensChip(name, "镜头 " + item.label);
             if (main && active) chip.setTag(1f);
             chip.setSelected(active);
-            styleLensChip(chip);
             chip.setOnClickListener(view -> {
                 if (!canSwitch()) return;
                 if (!active) select(item, modeForLens(item));
                 else if (main) setZoom(1f);
             });
         }
-        if (video && !lens.front && "0".equals(lens.id)) {
-            for (int factor : new int[]{2, 4, 10}) {
-                if (factor < lens.minZoom || factor > lens.maxZoom) continue;
-                String label = factor + "×";
-                TextView chip = addLensChip(label, "变焦 " + label);
-                chip.setTag((float) factor);
-                chip.setOnClickListener(view -> {
-                    if (canSwitch()) setZoom(factor);
-                });
+        if (zoomStrip) {
+            Lens main = camera.getLenses().stream().filter(item -> "0".equals(item.id)
+                    && item.supports(video ? Mode.VIDEO : currentMode)).findFirst().orElse(null);
+            if (main != null) {
+                for (int factor : new int[]{2, 4, 10}) {
+                    if (factor < main.minZoom || factor > main.maxZoom) continue;
+                    String label = factor + "×";
+                    TextView chip = addLensChip(label, "变焦 " + label);
+                    if (lens == main) chip.setTag((float) factor);
+                    chip.setOnClickListener(view -> {
+                        if (!canSwitch()) return;
+                        if (lens == main) setZoom(factor);
+                        else selectAtZoom(main, modeForLens(main), factor);
+                    });
+                }
             }
-            updateZoomChips();
         }
+        updateZoomChips();
         lensRow.setVisibility(lensRow.getChildCount() > 1 && !recording ? View.VISIBLE : View.GONE);
+    }
+
+    private boolean usesZoomStrip() {
+        return lens != null && !lens.front && "cupid".equals(Build.DEVICE)
+                && (currentMode == Mode.PHOTO || isVideoProfileMode(currentMode));
     }
 
     private TextView addLensChip(String name, String description) {
         TextView chip = label(name, 12, LIGHT);
         chip.setGravity(Gravity.CENTER);
-        chip.setPadding(dp(10), 0, dp(10), 0);
-        chip.setMinimumWidth(dp(42));
+        chip.setPadding(dp(6), 0, dp(6), 0);
+        chip.setMinimumWidth(dp(38));
         chip.setContentDescription(description);
         lensRow.addView(chip, new LinearLayout.LayoutParams(-2, dp(32)));
+        chip.setOnTouchListener(new View.OnTouchListener() {
+            private float downX;
+            private float startZoom;
+            private boolean moved;
+
+            @Override
+            public boolean onTouch(View view, MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    downX = event.getRawX();
+                    startZoom = currentZoom;
+                    moved = false;
+                } else if (action == MotionEvent.ACTION_MOVE && canSwitch() && lens.maxZoom > lens.minZoom) {
+                    float distance = event.getRawX() - downX;
+                    if (!moved && Math.abs(distance) > ViewConfiguration.get(MainActivity.this).getScaledTouchSlop()) {
+                        moved = true;
+                        draggingZoom = true;
+                        view.setPressed(false);
+                        zoomDial.setVisibility(View.VISIBLE);
+                        lensRow.setAlpha(0f);
+                        cameraLayout.header.setVisibility(View.INVISIBLE);
+                        cameraLayout.controls.setVisibility(View.INVISIBLE);
+                        updateZoomLabel(false);
+                    }
+                    if (moved) {
+                        setZoom((float) (startZoom * Math.exp(-3.2 * distance / Math.max(1, zoomDial.getWidth()))));
+                    }
+                } else if (moved && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)) {
+                    finishZoomDrag();
+                    updateZoomChips();
+                    if (action == MotionEvent.ACTION_UP) updateZoomLabel(true);
+                }
+                return moved;
+            }
+        });
         return chip;
+    }
+
+    private void finishZoomDrag() {
+        if (!draggingZoom) return;
+        draggingZoom = false;
+        zoomDial.setVisibility(View.INVISIBLE);
+        lensRow.setAlpha(1f);
+        cameraLayout.header.setVisibility(View.VISIBLE);
+        cameraLayout.controls.setVisibility(View.VISIBLE);
+    }
+
+    private float displayZoom() {
+        return usesZoomStrip() && "2".equals(lens.id) ? currentZoom * 0.6f : currentZoom;
+    }
+
+    private int matchingFocalLength() {
+        return usesZoomStrip() && ("0".equals(lens.id) || "2".equals(lens.id)) ? 24 : 0;
     }
 
     private void setZoom(float factor) {
         currentZoom = Math.max(lens.minZoom, Math.min(lens.maxZoom, factor));
         camera.setZoom(currentZoom);
-        updateZoomChips();
-        updateZoomLabel(true);
+        if (draggingZoom) {
+            float lensFactor = displayZoom() / currentZoom;
+            zoomDial.update(lens.minZoom * lensFactor, lens.maxZoom * lensFactor,
+                    displayZoom(), matchingFocalLength());
+        } else {
+            updateZoomChips();
+            updateZoomLabel(true);
+        }
     }
 
     private void updateZoomChips() {
+        TextView nearest = null;
+        float difference = Float.POSITIVE_INFINITY;
         for (int i = 0; i < lensRow.getChildCount(); i++) {
             TextView chip = (TextView) lensRow.getChildAt(i);
-            if (chip.getTag() instanceof Float) {
-                chip.setSelected(Math.abs((Float) chip.getTag() - currentZoom) < 0.05f);
-                styleLensChip(chip);
+            if (!(chip.getTag() instanceof Float)) continue;
+            float candidate = Math.abs((float) Math.log((Float) chip.getTag() / currentZoom));
+            if (candidate < difference) {
+                difference = candidate;
+                nearest = chip;
             }
+        }
+        for (int i = 0; i < lensRow.getChildCount(); i++) {
+            TextView chip = (TextView) lensRow.getChildAt(i);
+            if (chip.getTag() instanceof Float) chip.setSelected(chip == nearest);
+            styleLensChip(chip);
         }
     }
 
     private void styleLensChip(TextView chip) {
         boolean active = chip.isSelected();
-        boolean video = isVideoProfileMode(currentMode);
-        chip.setTextColor(active ? (video ? BACKGROUND : accent) : LIGHT);
-        chip.setBackground(pressable(active ? (video ? accent : PANEL) : Color.TRANSPARENT,
-                Color.TRANSPARENT, video ? 18 : 13));
+        boolean strip = usesZoomStrip();
+        chip.setTextColor(active && strip ? BACKGROUND : active ? accent : LIGHT);
+        chip.setBackground(pressable(active ? (strip ? Color.WHITE : PANEL) : Color.TRANSPARENT,
+                Color.TRANSPARENT, strip ? 18 : 13));
     }
 
     private void switchCamera() {
@@ -786,6 +885,12 @@ public class MainActivity extends Activity implements CameraController.Listener 
     }
 
     private void select(Lens nextLens, Mode mode) {
+        selectAtZoom(nextLens, mode, 1f);
+    }
+
+    private void selectAtZoom(Lens nextLens, Mode mode, float zoom) {
+        finishZoomDrag();
+        selectedZoom = zoom;
         cancelPhotoSequence();
         controlsReady = false;
         selectionPending = true;
@@ -797,34 +902,107 @@ public class MainActivity extends Activity implements CameraController.Listener 
 
     private void showVideoSettings(View anchor) {
         if (lens == null || !isVideoProfileMode(currentMode) || recording || !canSwitch()) return;
-        PopupMenu popup = new PopupMenu(this, anchor);
-        for (Mode profile : VIDEO_PROFILES) {
-            if (!lens.supports(profile)) continue;
-            popup.getMenu().add(videoProfileLabel(profile)).setCheckable(true).setChecked(profile == currentMode)
-                    .setOnMenuItemClickListener(item -> {
-                        if (canSwitch()) {
-                            preferredVideoMode = profile;
-                            getPreferences(MODE_PRIVATE).edit().putString("videoProfile", profile.name()).apply();
-                            if (currentMode != profile) select(lens, profile);
-                        }
-                        return true;
-                    });
+        if (videoSettingsPopup != null) {
+            videoSettingsPopup.dismiss();
+            return;
         }
-        popup.show();
+        LinearLayout panel = vertical();
+        panel.setPadding(dp(12), dp(8), dp(12), dp(12));
+        panel.setBackground(shape(0xbd28282b, Color.TRANSPARENT, 22, 0));
+        populateVideoSettings(panel, currentMode);
+        int panelWidth = cameraLayout.getWidth() - cameraLayout.header.getPaddingStart()
+                - cameraLayout.header.getPaddingEnd();
+        PopupWindow popup = new PopupWindow(panel, panelWidth, ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        popup.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        popup.setOutsideTouchable(true);
+        popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
+        popup.setOnDismissListener(() -> videoSettingsPopup = null);
+        videoSettingsPopup = popup;
+        popup.showAsDropDown(anchor, 0, dp(6), Gravity.START);
+    }
+
+    private void populateVideoSettings(LinearLayout panel, Mode selected) {
+        panel.removeAllViews();
+        String resolution = videoResolution(selected);
+        int fps = videoFps(selected);
+
+        LinearLayout resolutions = addVideoChoiceRow(panel, "视频分辨率");
+        for (String choice : new String[]{"4K", "1080p", "720p"}) {
+            Mode profile = videoProfile(choice, fps);
+            if (!lens.supports(profile)) profile = videoProfile(choice, 30);
+            if (lens.supports(profile)) {
+                addVideoChoice(panel, resolutions, choice + "\n16:9", profile, choice.equals(resolution));
+            }
+        }
+
+        LinearLayout rates = addVideoChoiceRow(panel, "视频帧率");
+        for (int choice : new int[]{30, 60}) {
+            Mode profile = videoProfile(resolution, choice);
+            if (lens.supports(profile)) addVideoChoice(panel, rates, choice + " fps", profile, choice == fps);
+        }
+    }
+
+    private LinearLayout addVideoChoiceRow(LinearLayout panel, String title) {
+        TextView heading = label(title, 13, Color.WHITE);
+        heading.setPadding(dp(8), 0, 0, 0);
+        panel.addView(heading, new LinearLayout.LayoutParams(-1, dp(32)));
+        LinearLayout row = horizontal(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(2), dp(2), dp(2), dp(2));
+        row.setBackground(shape(0x22ffffff, Color.TRANSPARENT, 16, 0));
+        panel.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        return row;
+    }
+
+    private void addVideoChoice(LinearLayout panel, LinearLayout row, String text, Mode profile, boolean selected) {
+        TextView chip = label(text, 13, selected ? BACKGROUND : Color.WHITE);
+        chip.setGravity(Gravity.CENTER);
+        chip.setSelected(selected);
+        chip.setBackground(pressable(selected ? Color.WHITE : Color.TRANSPARENT, Color.TRANSPARENT, 14));
+        row.addView(chip, new LinearLayout.LayoutParams(0, dp(44), 1));
+        chip.setOnClickListener(view -> {
+            if (!canSwitch() || !lens.supports(profile)) return;
+            preferredVideoMode = profile;
+            getPreferences(MODE_PRIVATE).edit().putString("videoProfile", profile.name()).apply();
+            if (currentMode != profile) {
+                select(lens, profile);
+                populateVideoSettings(panel, profile);
+            }
+        });
+    }
+
+    private Mode videoProfile(String resolution, int fps) {
+        if ("4K".equals(resolution)) return fps == 60 ? Mode.VIDEO_4K_HIGH_FRAME_RATE : Mode.VIDEO_4K;
+        if ("720p".equals(resolution)) return fps == 60 ? Mode.VIDEO_720_HIGH_FRAME_RATE : Mode.VIDEO_720;
+        return fps == 60 ? Mode.VIDEO_HIGH_FRAME_RATE : Mode.VIDEO;
+    }
+
+    private String videoResolution(Mode mode) {
+        if (mode == Mode.VIDEO_4K || mode == Mode.VIDEO_4K_HIGH_FRAME_RATE) return "4K";
+        if (mode == Mode.VIDEO_720 || mode == Mode.VIDEO_720_HIGH_FRAME_RATE) return "720p";
+        return "1080p";
+    }
+
+    private int videoFps(Mode mode) {
+        return mode == Mode.VIDEO_HIGH_FRAME_RATE || mode == Mode.VIDEO_720_HIGH_FRAME_RATE
+                || mode == Mode.VIDEO_4K_HIGH_FRAME_RATE ? 60 : 30;
     }
 
     private String videoProfileLabel(Mode profile) {
-        String quality = profile == Mode.VIDEO_4K || profile == Mode.VIDEO_4K_HIGH_FRAME_RATE
-                ? "4K" : lens.video.getHeight() + "p";
-        int fps = profile == Mode.VIDEO_HIGH_FRAME_RATE || profile == Mode.VIDEO_4K_HIGH_FRAME_RATE ? 60 : 30;
-        return quality + " | " + fps + " fps";
+        return videoResolution(profile) + " | " + videoFps(profile) + " fps";
     }
 
     private void updateVideoSettings() {
         if (videoSettingsButton == null) return;
         boolean visible = lens != null && isVideoProfileMode(currentMode);
         videoSettingsButton.setVisibility(visible ? View.VISIBLE : View.GONE);
-        if (visible) videoSettingsButton.setText(videoProfileLabel(currentMode));
+        if (visible) {
+            videoSettingsButton.setText(videoProfileLabel(currentMode));
+            if (videoSettingsPopup != null) {
+                populateVideoSettings((LinearLayout) videoSettingsPopup.getContentView(), currentMode);
+            }
+        } else if (videoSettingsPopup != null) {
+            videoSettingsPopup.dismiss();
+        }
     }
 
     private void cycleFlash() {
@@ -1246,6 +1424,8 @@ public class MainActivity extends Activity implements CameraController.Listener 
             selectionPending = false;
             if (lens.front) lastFront = lens.id;
             else lastRear = lens.id;
+            float initialZoom = selectedZoom;
+            selectedZoom = 1f;
             if (changed) {
                 currentZoom = Math.max(lens.minZoom, Math.min(lens.maxZoom, 1f));
                 flash = Flash.OFF;
@@ -1262,6 +1442,7 @@ public class MainActivity extends Activity implements CameraController.Listener 
             updateVideoSettings();
             updateFlash();
             updateZoomLabel(false);
+            if (initialZoom != 1f) setZoom(initialZoom);
             updateEnabled();
             recordAfterAudioPermission();
         });
@@ -1350,12 +1531,17 @@ public class MainActivity extends Activity implements CameraController.Listener 
     }
 
     private void updateZoomLabel(boolean visible) {
+        zoomLabel.removeCallbacks(clearZoomLabel);
         if (lens == null || !visible) {
             zoomLabel.setVisibility(View.GONE);
             return;
         }
-        zoomLabel.setText(String.format(Locale.ROOT, "%.1f×", currentZoom));
+        int focal = matchingFocalLength();
+        String value = ZoomDialView.ratioLabel(displayZoom());
+        if (focal > 0) value += "\n" + Math.round(focal * displayZoom()) + " mm";
+        zoomLabel.setText(value);
         zoomLabel.setVisibility(View.VISIBLE);
+        zoomLabel.postDelayed(clearZoomLabel, 1400);
     }
 
     private void showNotice(String text) {
@@ -1405,6 +1591,7 @@ public class MainActivity extends Activity implements CameraController.Listener 
 
     private static boolean isVideoProfileMode(Mode mode) {
         return mode == Mode.VIDEO || mode == Mode.VIDEO_HIGH_FRAME_RATE
+                || mode == Mode.VIDEO_720 || mode == Mode.VIDEO_720_HIGH_FRAME_RATE
                 || mode == Mode.VIDEO_4K || mode == Mode.VIDEO_4K_HIGH_FRAME_RATE;
     }
 

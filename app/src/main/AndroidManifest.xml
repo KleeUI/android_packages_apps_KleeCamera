@@ -6,7 +6,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
-    <application android:label="可莉相机" android:theme="@style/CameraTheme"
+    <application android:label="相机" android:theme="@style/CameraTheme"
         android:allowBackup="false" android:supportsRtl="true" android:icon="@drawable/ic_camera">
         <activity android:name=".MainActivity" android:exported="true" android:configChanges="assetsPaths"
             android:screenOrientation="portrait">

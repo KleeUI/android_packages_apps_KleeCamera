@@ -43,7 +43,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public final class CameraController {
     public enum Mode {
-        PHOTO, VIDEO, VIDEO_HIGH_FRAME_RATE, VIDEO_4K, VIDEO_4K_HIGH_FRAME_RATE, SLOW_MOTION,
+        PHOTO, VIDEO, VIDEO_HIGH_FRAME_RATE, VIDEO_720, VIDEO_720_HIGH_FRAME_RATE,
+        VIDEO_4K, VIDEO_4K_HIGH_FRAME_RATE, SLOW_MOTION,
         PRO, RAW, HDR, NIGHT, LIGHT_TRAILS, PORTRAIT, HIGH_RES, TIME_LAPSE, DOCUMENT
     }
     public enum Flash { OFF, AUTO, ON, TORCH }
@@ -67,7 +68,7 @@ public final class CameraController {
         final StreamConfigurationMap streams;
         final Map<Mode, Integer> extensions = new EnumMap<>(Mode.class);
         final Size jpeg, raw, video, video4k, highResolution, highSpeed;
-        final boolean videoHighFrameRate, video4kHighFrameRate;
+        final boolean video720, videoHighFrameRate, video720HighFrameRate, video4kHighFrameRate;
         final boolean maxPixelMode, manual;
 
         Lens(String id, CameraCharacteristics info, CameraManager manager, boolean cupid) {
@@ -81,12 +82,17 @@ public final class CameraController {
             raw = largest(streams.getOutputSizes(ImageFormat.RAW_SENSOR));
             Size[] yuvSizes = streams.getOutputSizes(ImageFormat.YUV_420_888);
             video = choose(yuvSizes, 16.0 / 9, 1920, 1080);
+            boolean has720pStream = yuvSizes != null && Arrays.asList(yuvSizes).contains(VIDEO_720_SIZE);
+            video720 = has720pStream
+                    && streams.getOutputMinFrameDuration(ImageFormat.YUV_420_888, VIDEO_720_SIZE) <= 34_000_000L
+                    && YuvVideo.supports(VIDEO_720_SIZE, 30);
             Size uhd = new Size(3840, 2160);
             video4k = yuvSizes != null && Arrays.asList(yuvSizes).contains(uhd)
                     && streams.getOutputMinFrameDuration(ImageFormat.YUV_420_888, uhd) <= 34_000_000L
                     && YuvVideo.supports(uhd, 30) ? uhd : null;
             boolean cupidMain = cupid && id.equals("0");
             videoHighFrameRate = new Size(1920, 1080).equals(video) && supportsHighFrameRate(info, cupidMain, video);
+            video720HighFrameRate = has720pStream && supportsHighFrameRate(info, cupidMain, VIDEO_720_SIZE);
             video4kHighFrameRate = video4k != null && supportsHighFrameRate(info, cupidMain, uhd);
             Size large = largest(streams.getHighResolutionOutputSizes(ImageFormat.JPEG));
             boolean maximum = false;
@@ -152,6 +158,8 @@ public final class CameraController {
                 case VIDEO:
                 case TIME_LAPSE: return video != null;
                 case VIDEO_HIGH_FRAME_RATE: return videoHighFrameRate;
+                case VIDEO_720: return video720;
+                case VIDEO_720_HIGH_FRAME_RATE: return video720HighFrameRate;
                 case VIDEO_4K: return video4k != null;
                 case VIDEO_4K_HIGH_FRAME_RATE: return video4kHighFrameRate;
                 case SLOW_MOTION: return highSpeed != null;
@@ -167,6 +175,7 @@ public final class CameraController {
     }
 
     private static final String TAG = "KleeCamera";
+    private static final Size VIDEO_720_SIZE = new Size(1280, 720);
     private static final Range<Integer> VIDEO_RATE = new Range<>(30, 30);
     private static final Range<Integer> HIGH_VIDEO_RATE = new Range<>(60, 60);
     private static final String STREAM_FPS_SECTION = "org.quic.camera2.streamBasedFPS.info.";
@@ -451,7 +460,8 @@ public final class CameraController {
                             Range<Integer>[] rates = lens.info.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
                             if (highFrameRate) {
                                 setHighVideoRate(repeating);
-                            } else if (mode == Mode.VIDEO_4K && rates != null && Arrays.asList(rates).contains(VIDEO_RATE)) {
+                            } else if ((mode == Mode.VIDEO_4K || mode == Mode.VIDEO_720)
+                                    && rates != null && Arrays.asList(rates).contains(VIDEO_RATE)) {
                                 repeating.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, VIDEO_RATE);
                             }
                             recorder.start();
@@ -721,6 +731,7 @@ public final class CameraController {
 
     private Size videoSize() {
         if (mode == Mode.VIDEO_4K || mode == Mode.VIDEO_4K_HIGH_FRAME_RATE) return lens.video4k;
+        if (mode == Mode.VIDEO_720 || mode == Mode.VIDEO_720_HIGH_FRAME_RATE) return VIDEO_720_SIZE;
         if (mode == Mode.SLOW_MOTION) return lens.highSpeed;
         return lens.video;
     }
@@ -1002,11 +1013,12 @@ public final class CameraController {
     }
 
     public static boolean hasVideoAudio(Mode mode) {
-        return mode == Mode.VIDEO || mode == Mode.VIDEO_4K || isHighFrameRate(mode);
+        return mode == Mode.VIDEO || mode == Mode.VIDEO_720 || mode == Mode.VIDEO_4K || isHighFrameRate(mode);
     }
 
     private static boolean isHighFrameRate(Mode mode) {
-        return mode == Mode.VIDEO_HIGH_FRAME_RATE || mode == Mode.VIDEO_4K_HIGH_FRAME_RATE;
+        return mode == Mode.VIDEO_HIGH_FRAME_RATE || mode == Mode.VIDEO_720_HIGH_FRAME_RATE
+                || mode == Mode.VIDEO_4K_HIGH_FRAME_RATE;
     }
 
     private static boolean supportsHighFrameRate(CameraCharacteristics info, boolean cupidMain, Size size) {
