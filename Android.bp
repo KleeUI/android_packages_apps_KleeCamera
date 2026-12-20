@@ -15,7 +15,6 @@ android_app {
     target_sdk_version: "34",
     java_version: "11",
     product_specific: true,
-    overrides: ["Camera2"],
     required: ["klee-camera-sysconfig"],
 }
 
